@@ -17,6 +17,8 @@
 #include <nnstreamer.h>
 #include <nnstreamer_internal.h>
 #include <nnstreamer_plugin_api.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include "unittest_util.h"
 
 #if defined(__APPLE__)
@@ -8204,6 +8206,389 @@ TEST (nnstreamer_capi_flex, src_multi)
   ml_tensors_info_destroy (in_info);
   ml_tensors_data_destroy (in_data);
   g_free (count_sink);
+}
+
+/**
+ * @brief Result of a flexible tensor sink callback.
+ */
+typedef struct {
+  guint received;
+  size_t size;
+} TestFlexSinkResult;
+
+/**
+ * @brief Callback to record what a flexible tensor sink handed over.
+ */
+static void
+test_sink_callback_flex_size (
+    const ml_tensors_data_h data, const ml_tensors_info_h info, void *user_data)
+{
+  TestFlexSinkResult *result = (TestFlexSinkResult *) user_data;
+  void *raw = NULL;
+  size_t size = 0;
+
+  G_LOCK (callback_lock);
+  if (ml_tensors_data_get_tensor_data (data, 0, &raw, &size) == ML_ERROR_NONE)
+    result->size = size;
+  result->received = result->received + 1;
+  G_UNLOCK (callback_lock);
+}
+
+/**
+ * @brief Fill a tensor meta that describes a valid flexible tensor.
+ */
+static void
+init_flex_meta (GstTensorMetaInfo *meta)
+{
+  gst_tensor_meta_info_init (meta);
+  meta->type = _NNS_INT32;
+  meta->dimension[0] = 4U;
+}
+
+/**
+ * @brief Serialize a flexible tensor header into a zeroed block.
+ * @param meta The header to write, whether nnstreamer takes it for a valid one or not.
+ * @param size The least size of the block in bytes.
+ * @return The block, at least as large as the header, NULL on failure. Free with g_free ().
+ */
+static guint8 *
+create_flex_header (GstTensorMetaInfo *meta, gsize size)
+{
+  GstTensorMetaInfo valid;
+  guint8 *content;
+
+  gst_tensor_meta_info_init (&valid);
+  content = (guint8 *) g_malloc0 (
+      MAX (size, gst_tensor_meta_info_get_header_size (&valid)));
+
+  /* nnstreamer does not serialize a meta it would not parse, so that one is laid out here */
+  if (!gst_tensor_meta_info_validate (meta))
+    memcpy (content, meta, sizeof (GstTensorMetaInfo));
+  else if (!gst_tensor_meta_info_update_header (meta, content))
+    g_clear_pointer (&content, g_free);
+
+  return content;
+}
+
+/**
+ * @brief Write a flexible tensor header, cut down to the given size, into a new temp dir.
+ * @param meta The header to write, NULL to leave the file zeroed.
+ * @param size The file size in bytes. The header is truncated or zero-padded to it.
+ * @param dir Set to the directory holding the file, NULL on failure.
+ * @return The file path, NULL on failure. Release both with remove_flex_header_file ().
+ */
+static gchar *
+create_flex_header_file (GstTensorMetaInfo *meta, gsize size, gchar **dir)
+{
+  gchar *path = NULL;
+  gchar *tmpdir;
+  guint8 *content;
+
+  *dir = NULL;
+
+  if (size == 0)
+    return NULL;
+
+  tmpdir = g_build_path (G_DIR_SEPARATOR_S, g_get_tmp_dir (), "nns-flex-XXXXXX", NULL);
+  if (!g_mkdtemp (tmpdir)) {
+    g_free (tmpdir);
+    return NULL;
+  }
+
+  content = meta ? create_flex_header (meta, size) : (guint8 *) g_malloc0 (size);
+
+  if (content) {
+    path = g_build_path (G_DIR_SEPARATOR_S, tmpdir, "flex-header", NULL);
+    if (!g_file_set_contents (path, (const gchar *) content, size, NULL))
+      g_clear_pointer (&path, g_free);
+  }
+
+  g_free (content);
+
+  if (path) {
+    *dir = tmpdir;
+  } else {
+    g_remove (tmpdir);
+    g_free (tmpdir);
+  }
+
+  return path;
+}
+
+/**
+ * @brief Remove a file created by create_flex_header_file () and its directory.
+ */
+static void
+remove_flex_header_file (gchar *file, gchar *dir)
+{
+  g_remove (file);
+  g_remove (dir);
+  g_free (file);
+  g_free (dir);
+}
+
+/**
+ * @brief Push a file into a flexible tensor sink and report what the sink gave back.
+ */
+static void
+run_flex_header_pipeline (const gchar *sink, const gchar *file, guint expected,
+    TestFlexSinkResult *result)
+{
+  ml_pipeline_h handle;
+  ml_pipeline_sink_h sinkhandle;
+  gchar *pipeline;
+  int status;
+
+  pipeline = g_strdup_printf ("filesrc location=\"%s\" ! "
+                              "other/tensors,format=flexible,framerate=(fraction)10/1 ! "
+                              "%s name=sinkx sync=false",
+      file, sink);
+
+  status = ml_pipeline_construct (pipeline, NULL, NULL, &handle);
+  g_free (pipeline);
+  ASSERT_EQ (status, ML_ERROR_NONE);
+
+  status = ml_pipeline_sink_register (
+      handle, "sinkx", test_sink_callback_flex_size, result, &sinkhandle);
+  EXPECT_EQ (status, ML_ERROR_NONE);
+
+  status = ml_pipeline_start (handle);
+  EXPECT_EQ (status, ML_ERROR_NONE);
+
+  /* the buffer is pushed once the source is running, so wait for that first */
+  status = waitPipelineStateChange (handle, ML_PIPELINE_STATE_PLAYING, 2000);
+  EXPECT_EQ (status, ML_ERROR_NONE);
+
+  if (expected > 0)
+    wait_pipeline_process_buffers (result->received, expected);
+  g_usleep (300000);
+
+  status = ml_pipeline_destroy (handle);
+  EXPECT_EQ (status, ML_ERROR_NONE);
+}
+
+/**
+ * @brief Unmap the pages of a buffer created by push_guarded_buffer ().
+ */
+static void
+unmap_guarded_pages (gpointer pages)
+{
+  munmap (pages, 2 * (gsize) sysconf (_SC_PAGESIZE));
+}
+
+/**
+ * @brief Push bytes into an appsrc as a memory that ends where an inaccessible page begins.
+ * @param appsrc The appsrc element.
+ * @param data The bytes to push.
+ * @param size The number of bytes, a page at most.
+ * @return TRUE if the appsrc took the buffer.
+ */
+static gboolean
+push_guarded_buffer (GstElement *appsrc, const guint8 *data, gsize size)
+{
+  const gsize pagesize = (gsize) sysconf (_SC_PAGESIZE);
+  GstFlowReturn ret = GST_FLOW_ERROR;
+  GstBuffer *buffer;
+  guint8 *pages;
+
+  if (!appsrc || size > pagesize)
+    return FALSE;
+
+  pages = (guint8 *) mmap (NULL, 2 * pagesize, PROT_READ | PROT_WRITE,
+      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  if (pages == MAP_FAILED)
+    return FALSE;
+
+  memcpy (pages + pagesize - size, data, size);
+  if (mprotect (pages + pagesize, pagesize, PROT_NONE) != 0) {
+    munmap (pages, 2 * pagesize);
+    return FALSE;
+  }
+
+  buffer = gst_buffer_new_wrapped_full (GST_MEMORY_FLAG_READONLY, pages,
+      pagesize, pagesize - size, size, pages, unmap_guarded_pages);
+  g_signal_emit_by_name (appsrc, "push-buffer", buffer, &ret);
+  gst_buffer_unref (buffer);
+
+  return ret == GST_FLOW_OK;
+}
+
+/**
+ * @brief Test NNStreamer pipeline for a flexible tensor smaller than the parsed meta.
+ */
+TEST (nnstreamer_capi_flex, sink_short_header_n)
+{
+  const gchar pipeline[] = "appsrc name=srcx caps=other/tensors,format=flexible,framerate=(fraction)0/1 ! "
+                           "tensor_sink name=sinkx sync=false";
+  const gsize dsize = 4 * sizeof (gint32);
+  GstTensorMetaInfo meta;
+  TestFlexSinkResult result = { 0U, 0 };
+  ml_pipeline_h handle;
+  ml_pipeline_sink_h sinkhandle;
+  GstElement *appsrc;
+  gsize hsize;
+  int status;
+
+  init_flex_meta (&meta);
+  hsize = gst_tensor_meta_info_get_header_size (&meta);
+  g_autofree guint8 *content = create_flex_header (&meta, hsize + dsize);
+  ASSERT_TRUE (content != NULL);
+
+  status = ml_pipeline_construct (pipeline, NULL, NULL, &handle);
+  ASSERT_EQ (status, ML_ERROR_NONE);
+
+  status = ml_pipeline_sink_register (
+      handle, "sinkx", test_sink_callback_flex_size, &result, &sinkhandle);
+  EXPECT_EQ (status, ML_ERROR_NONE);
+
+  status = ml_pipeline_start (handle);
+  EXPECT_EQ (status, ML_ERROR_NONE);
+
+  appsrc = gst_bin_get_by_name (GST_BIN (((ml_pipeline *) handle)->element), "srcx");
+
+  /* parsing this memory instead of dropping it runs into the page behind it */
+  EXPECT_TRUE (push_guarded_buffer (appsrc, content, 16));
+
+  /* the complete tensor behind it is the only one the sink hands over */
+  EXPECT_TRUE (push_guarded_buffer (appsrc, content, hsize + dsize));
+  wait_pipeline_process_buffers (result.received, 1U);
+
+  gst_clear_object (&appsrc);
+  status = ml_pipeline_destroy (handle);
+  EXPECT_EQ (status, ML_ERROR_NONE);
+
+  EXPECT_EQ (result.received, 1U);
+  EXPECT_EQ (result.size, dsize);
+}
+
+/**
+ * @brief Test NNStreamer pipeline for a flexible tensor without a valid meta.
+ */
+TEST (nnstreamer_capi_flex, sink_invalid_magic_n)
+{
+  GstTensorMetaInfo meta;
+  TestFlexSinkResult result = { 0U, 0 };
+  gchar *dir, *file;
+
+  /* long enough for the parser, zeroed so that it rejects the meta */
+  gst_tensor_meta_info_init (&meta);
+  file = create_flex_header_file (NULL, gst_tensor_meta_info_get_header_size (&meta), &dir);
+  ASSERT_TRUE (file != NULL);
+
+  run_flex_header_pipeline ("tensor_sink", file, 0, &result);
+  EXPECT_EQ (result.received, 0U);
+
+  remove_flex_header_file (file, dir);
+}
+
+/**
+ * @brief Test NNStreamer pipeline for a flexible tensor whose meta fails to validate.
+ */
+TEST (nnstreamer_capi_flex, sink_invalid_type_n)
+{
+  GstTensorMetaInfo meta;
+  TestFlexSinkResult result = { 0U, 0 };
+  gchar *dir, *file;
+  gsize hsize;
+
+  init_flex_meta (&meta);
+  hsize = gst_tensor_meta_info_get_header_size (&meta);
+
+  /* the version still tells the header size, so only the parser can refuse this */
+  meta.type = _NNS_END;
+  file = create_flex_header_file (&meta, hsize, &dir);
+  ASSERT_TRUE (file != NULL);
+
+  run_flex_header_pipeline ("tensor_sink", file, 0, &result);
+  EXPECT_EQ (result.received, 0U);
+
+  remove_flex_header_file (file, dir);
+}
+
+/**
+ * @brief Test NNStreamer pipeline for a flexible tensor of an unsupported meta version.
+ */
+TEST (nnstreamer_capi_flex, sink_unsupported_version_n)
+{
+  GstTensorMetaInfo meta;
+  TestFlexSinkResult result = { 0U, 0 };
+  gchar *dir, *file;
+  gsize hsize;
+
+  init_flex_meta (&meta);
+  hsize = gst_tensor_meta_info_get_header_size (&meta);
+
+  /* keep the version tag the meta is validated against, drop the version number */
+  meta.version &= 0xFF000000U;
+  file = create_flex_header_file (&meta, hsize, &dir);
+  ASSERT_TRUE (file != NULL);
+
+  run_flex_header_pipeline ("tensor_sink", file, 0, &result);
+  EXPECT_EQ (result.received, 0U);
+
+  remove_flex_header_file (file, dir);
+}
+
+/**
+ * @brief Test NNStreamer pipeline for a flexible tensor holding a truncated header.
+ */
+TEST (nnstreamer_capi_flex, sink_truncated_header_n)
+{
+  GstTensorMetaInfo meta;
+  TestFlexSinkResult result = { 0U, 0 };
+  gchar *dir, *file;
+
+  /* the whole meta is there, the 128 byte header it declares is not */
+  init_flex_meta (&meta);
+  file = create_flex_header_file (&meta, 96, &dir);
+  ASSERT_TRUE (file != NULL);
+
+  run_flex_header_pipeline ("tensor_sink", file, 0, &result);
+  EXPECT_EQ (result.received, 0U);
+
+  remove_flex_header_file (file, dir);
+}
+
+/**
+ * @brief Test NNStreamer pipeline for a truncated flexible tensor reaching an appsink.
+ */
+TEST (nnstreamer_capi_flex, sink_truncated_header_appsink_n)
+{
+  GstTensorMetaInfo meta;
+  TestFlexSinkResult result = { 0U, 0 };
+  gchar *dir, *file;
+
+  init_flex_meta (&meta);
+  file = create_flex_header_file (&meta, 96, &dir);
+  ASSERT_TRUE (file != NULL);
+
+  run_flex_header_pipeline ("appsink", file, 0, &result);
+  EXPECT_EQ (result.received, 0U);
+
+  remove_flex_header_file (file, dir);
+}
+
+/**
+ * @brief Test NNStreamer pipeline for a flexible tensor that carries a header and no data.
+ * @note This pins the header boundary only. Whether the payload matches the dimension
+ *       the header declares is not checked by the sink callback.
+ */
+TEST (nnstreamer_capi_flex, sink_header_only)
+{
+  GstTensorMetaInfo meta;
+  TestFlexSinkResult result = { 0U, 1 };
+  gchar *dir, *file;
+
+  init_flex_meta (&meta);
+  file = create_flex_header_file (
+      &meta, gst_tensor_meta_info_get_header_size (&meta), &dir);
+  ASSERT_TRUE (file != NULL);
+
+  run_flex_header_pipeline ("tensor_sink", file, 1, &result);
+  EXPECT_EQ (result.received, 1U);
+  EXPECT_EQ (result.size, 0U);
+
+  remove_flex_header_file (file, dir);
 }
 
 /**
