@@ -8,6 +8,9 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 
 import java.nio.ByteBuffer;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.*;
 
@@ -17,6 +20,8 @@ import static org.junit.Assert.*;
 @RunWith(AndroidJUnit4.class)
 public class APITestCustomFilter {
     private int mReceived = 0;
+    private final AtomicInteger mCounted = new AtomicInteger();
+    private final Semaphore mInvoked = new Semaphore(0);
     private boolean mInvalidState = false;
     private boolean mRegistered = false;
     private CustomFilter mCustomPassthrough;
@@ -51,6 +56,44 @@ public class APITestCustomFilter {
             mReceived++;
         }
     };
+
+    private Pipeline.NewDataCallback mCountCb = new Pipeline.NewDataCallback() {
+        @Override
+        public void onNewDataReceived(TensorsData data) {
+            mCounted.incrementAndGet();
+        }
+    };
+
+    /**
+     * Runs a pipeline with a custom-filter which releases mInvoked and returns invalid output data.
+     * The invoke should fail and stop the stream with an error, while a dropped buffer would let
+     * the next input reach the custom-filter.
+     */
+    private void runInvalidOutputPipeline(String filterName, TensorsInfo info) throws Exception {
+        String desc = "appsrc name=srcx ! " +
+                "other/tensor,dimension=(string)10,type=(string)int32,framerate=(fraction)0/1 ! " +
+                "tensor_filter framework=custom-easy model=" + filterName + " ! " +
+                "tensor_sink name=sinkx";
+
+        try (Pipeline pipe = new Pipeline(desc)) {
+            pipe.registerSinkCallback("sinkx", mCountCb);
+            pipe.start();
+
+            pipe.inputData("srcx", TensorsData.allocate(info));
+            assertTrue(mInvoked.tryAcquire(10, TimeUnit.SECONDS));
+
+            for (int i = 0; i < 4; i++) {
+                pipe.inputData("srcx", TensorsData.allocate(info));
+            }
+
+            assertFalse(mInvoked.tryAcquire(500, TimeUnit.MILLISECONDS));
+            assertEquals(Pipeline.State.UNKNOWN, pipe.getState());
+
+            pipe.stop();
+        }
+
+        assertEquals(0, mCounted.get());
+    }
 
     private void registerCustomFilters() {
         try {
@@ -270,6 +313,86 @@ public class APITestCustomFilter {
             /* check received data from sink */
             assertFalse(mInvalidState);
             assertEquals(5, mReceived);
+        } catch (Exception e) {
+            fail();
+        }
+    }
+
+    @Test
+    public void testInvokeInvalidOutputSize_n() {
+        TensorsInfo inputInfo = new TensorsInfo();
+        inputInfo.addTensorInfo(NNStreamer.TensorType.INT32, new int[]{10});
+
+        TensorsInfo outputInfo = inputInfo.clone();
+
+        /* the size of the output data is larger than the registered output info */
+        final TensorsInfo invalidInfo = new TensorsInfo();
+        invalidInfo.addTensorInfo(NNStreamer.TensorType.INT32, new int[]{20});
+
+        try (CustomFilter customInvalid = CustomFilter.create("custom-invalid-size",
+                inputInfo, outputInfo, new CustomFilter.Callback() {
+            @Override
+            public TensorsData invoke(TensorsData in) {
+                TensorsData out = TensorsData.allocate(invalidInfo);
+
+                mInvoked.release();
+                return out;
+            }
+        })) {
+            runInvalidOutputPipeline(customInvalid.getName(), inputInfo);
+        } catch (Exception e) {
+            fail();
+        }
+    }
+
+    @Test
+    public void testInvokeInvalidOutputCount_n() {
+        TensorsInfo inputInfo = new TensorsInfo();
+        inputInfo.addTensorInfo(NNStreamer.TensorType.INT32, new int[]{10});
+
+        TensorsInfo outputInfo = inputInfo.clone();
+
+        /* the number of the output tensors is larger than the registered output info */
+        final TensorsInfo invalidInfo = inputInfo.clone();
+        invalidInfo.addTensorInfo(NNStreamer.TensorType.INT32, new int[]{10});
+
+        try (CustomFilter customInvalid = CustomFilter.create("custom-invalid-count",
+                inputInfo, outputInfo, new CustomFilter.Callback() {
+            @Override
+            public TensorsData invoke(TensorsData in) {
+                TensorsData out = TensorsData.allocate(invalidInfo);
+
+                mInvoked.release();
+                return out;
+            }
+        })) {
+            runInvalidOutputPipeline(customInvalid.getName(), inputInfo);
+        } catch (Exception e) {
+            fail();
+        }
+    }
+
+    @Test
+    public void testInvokeClosedOutput_n() {
+        TensorsInfo inputInfo = new TensorsInfo();
+        inputInfo.addTensorInfo(NNStreamer.TensorType.INT32, new int[]{10});
+
+        TensorsInfo outputInfo = inputInfo.clone();
+
+        try (CustomFilter customInvalid = CustomFilter.create("custom-invalid-closed",
+                inputInfo, outputInfo, new CustomFilter.Callback() {
+            @Override
+            public TensorsData invoke(TensorsData in) {
+                TensorsData out = TensorsData.allocate(in.getTensorsInfo());
+
+                /* the data list of a closed object is empty */
+                out.close();
+
+                mInvoked.release();
+                return out;
+            }
+        })) {
+            runInvalidOutputPipeline(customInvalid.getName(), inputInfo);
         } catch (Exception e) {
             fail();
         }
