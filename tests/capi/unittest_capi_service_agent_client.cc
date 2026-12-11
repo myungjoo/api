@@ -25,6 +25,8 @@ typedef struct {
   GMutex lock;
   GHashTable *lists; /**< Lists returned by json_object_get_members () */
   guint num_lists;
+  GHashTable *nodes; /**< Nodes returned by json_builder_get_root () */
+  guint num_nodes;
 } ownership_track_s;
 
 static ownership_track_s ownership_track;
@@ -35,6 +37,8 @@ static ownership_track_s ownership_track;
 typedef struct {
   guint num_lists;
   guint unreleased_lists;
+  guint num_nodes;
+  guint unreleased_nodes;
 } ownership_result_s;
 
 /**
@@ -60,6 +64,8 @@ _ownership_track_start (void)
   g_mutex_lock (&ownership_track.lock);
   ownership_track.lists = g_hash_table_new (g_direct_hash, g_direct_equal);
   ownership_track.num_lists = 0U;
+  ownership_track.nodes = g_hash_table_new (g_direct_hash, g_direct_equal);
+  ownership_track.num_nodes = 0U;
   g_mutex_unlock (&ownership_track.lock);
 }
 
@@ -74,6 +80,10 @@ _ownership_track_stop (ownership_result_s *result)
   result->unreleased_lists = g_hash_table_size (ownership_track.lists);
   g_hash_table_destroy (ownership_track.lists);
   ownership_track.lists = NULL;
+  result->num_nodes = ownership_track.num_nodes;
+  result->unreleased_nodes = g_hash_table_size (ownership_track.nodes);
+  g_hash_table_destroy (ownership_track.nodes);
+  ownership_track.nodes = NULL;
   g_mutex_unlock (&ownership_track.lock);
 }
 
@@ -113,6 +123,86 @@ g_list_free (GList *list)
 
   next_fn (list);
 }
+
+#if defined(__TIZEN__)
+#define TEST_APP_ID "org.tizen.ml-service-unittest"
+
+static gint app_id_stub_enabled;
+
+/**
+ * @brief Override of app_get_id () that gives a test app id while the stub is enabled.
+ */
+extern "C" int
+app_get_id (char **id)
+{
+  static auto next_fn = (int (*) (char **)) _get_next_symbol ("app_get_id");
+
+  if (g_atomic_int_get (&app_id_stub_enabled)) {
+    *id = g_strdup (TEST_APP_ID);
+    return 0; /* APP_ERROR_NONE */
+  }
+
+  return next_fn (id);
+}
+
+/**
+ * @brief Override of json_builder_get_root () that records the returned node.
+ */
+extern "C" JsonNode *
+json_builder_get_root (JsonBuilder *builder)
+{
+  static auto next_fn = (JsonNode * (*) (JsonBuilder *) )
+      _get_next_symbol ("json_builder_get_root");
+  JsonNode *root = next_fn (builder);
+
+  g_mutex_lock (&ownership_track.lock);
+  if (ownership_track.nodes && root) {
+    g_hash_table_add (ownership_track.nodes, root);
+    ownership_track.num_nodes++;
+  }
+  g_mutex_unlock (&ownership_track.lock);
+
+  return root;
+}
+
+/**
+ * @brief Mark a recorded node as released.
+ */
+static void
+_ownership_track_release_node (JsonNode *node)
+{
+  g_mutex_lock (&ownership_track.lock);
+  if (ownership_track.nodes)
+    g_hash_table_remove (ownership_track.nodes, node);
+  g_mutex_unlock (&ownership_track.lock);
+}
+
+/**
+ * @brief Override of json_node_unref () that marks a recorded node as released.
+ * @note Any unref counts as a release, whatever the reference count, so this
+ *       detects a leak only of a node that has no other owner.
+ */
+extern "C" void
+json_node_unref (JsonNode *node)
+{
+  static auto next_fn = (void (*) (JsonNode *)) _get_next_symbol ("json_node_unref");
+
+  _ownership_track_release_node (node);
+  next_fn (node);
+}
+
+/**
+ * @brief Override of json_node_free () that marks a recorded node as released.
+ */
+extern "C" void
+json_node_free (JsonNode *node)
+{
+  static auto next_fn = (void (*) (JsonNode *)) _get_next_symbol ("json_node_free");
+
+  _ownership_track_release_node (node);
+  next_fn (node);
+}
+#endif /* __TIZEN__ */
 
 /**
  * @brief Test base class for Database of ML Service API.
@@ -1729,6 +1819,57 @@ TEST_F (MLServiceAgentTest, resource_get_member_lists)
   }
   g_rmdir (dir);
 }
+
+#if defined(__TIZEN__)
+/**
+ * @brief Test that adding a resource in an app context releases the JSON root node of the app info.
+ */
+TEST_F (MLServiceAgentTest, resource_add_app_info)
+{
+  int status;
+  const gchar *key = "res_app_info";
+  g_autofree gchar *dir = NULL;
+  g_autofree gchar *res_path = NULL;
+  gchar *app_info = NULL;
+  guint length = 0U;
+  ownership_result_s result;
+  ml_information_list_h info_list = NULL;
+  ml_information_h info = NULL;
+
+  dir = g_dir_make_tmp ("ml-service-XXXXXX", NULL);
+  ASSERT_NE (nullptr, dir);
+
+  res_path = g_build_filename (dir, "res.dat", NULL);
+  EXPECT_TRUE (g_file_set_contents (res_path, "0", -1, NULL));
+
+  status = ml_service_resource_delete (key);
+  EXPECT_TRUE (status == ML_ERROR_NONE || status == ML_ERROR_INVALID_PARAMETER);
+
+  g_atomic_int_set (&app_id_stub_enabled, TRUE);
+  _ownership_track_start ();
+  status = ml_service_resource_add (key, res_path, "app info test");
+  _ownership_track_stop (&result);
+  g_atomic_int_set (&app_id_stub_enabled, FALSE);
+
+  EXPECT_EQ (ML_ERROR_NONE, status);
+  EXPECT_EQ (1U, result.num_nodes);
+  EXPECT_EQ (0U, result.unreleased_nodes);
+
+  status = ml_service_resource_get (key, &info_list);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+  EXPECT_EQ (ML_ERROR_NONE, ml_information_list_length (info_list, &length));
+  EXPECT_EQ (1U, length);
+  EXPECT_EQ (ML_ERROR_NONE, ml_information_list_get (info_list, 0, &info));
+  EXPECT_EQ (ML_ERROR_NONE, ml_information_get (info, "app_info", (void **) &app_info));
+  EXPECT_TRUE (app_info && strstr (app_info, TEST_APP_ID));
+
+  EXPECT_EQ (ML_ERROR_NONE, ml_information_list_destroy (info_list));
+  EXPECT_EQ (ML_ERROR_NONE, ml_service_resource_delete (key));
+
+  g_remove (res_path);
+  g_rmdir (dir);
+}
+#endif /* __TIZEN__ */
 
 /**
  * @brief Negative testcase of ml-service-resource - add invalid param.
