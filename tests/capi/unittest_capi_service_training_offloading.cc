@@ -15,6 +15,7 @@
 
 #include "ml-api-service-offloading.h"
 #include "ml-api-service-training-offloading.h"
+#include "unittest_error_hook.hh"
 #include "unittest_util.h"
 
 /**
@@ -451,6 +452,186 @@ TEST_F (MLServiceTrainingOffloading, stopInvalidParam1_n)
   EXPECT_EQ (ML_ERROR_NONE, status);
 
   EXPECT_EQ (g_remove (receiver_config), 0);
+}
+
+/**
+ * @brief Wait until the pipeline description registered under @a key is @a expected.
+ */
+static gboolean
+_wait_for_registered_pipeline (const gchar *key, const gchar *expected)
+{
+  const gint64 deadline = g_get_monotonic_time () + 10 * G_TIME_SPAN_SECOND;
+
+  do {
+    g_autofree gchar *desc = NULL;
+
+    if (ml_service_pipeline_get (key, &desc) == ML_ERROR_NONE
+        && g_strcmp0 (desc, expected) == 0)
+      return TRUE;
+    g_usleep (10000);
+  } while (g_get_monotonic_time () < deadline);
+
+  return FALSE;
+}
+
+/**
+ * @brief Send @a payload of @a len bytes, without a trailing NUL, to a training receiver as its pipeline and start the receiver.
+ * @return The status of ml_service_start () on the receiver.
+ */
+static int
+_start_receiver_with_raw_pipeline (gchar *payload, gsize len)
+{
+  int status;
+  int start_status = ML_ERROR_UNKNOWN;
+  ml_service_h receiver_h = NULL;
+  ml_service_h sender_h = NULL;
+  g_autofree gchar *expected = g_strndup (payload, len);
+  g_autofree gchar *tmp_dir = g_dir_make_tmp ("ml_training_XXXXXX", NULL);
+  guint avail_port = get_available_port ();
+  g_autofree gchar *receiver_config
+      = prepare_test_config ("training_offloading_receiver.conf", avail_port);
+  g_autofree gchar *sender_config
+      = prepare_test_config ("service_offloading_sender.conf", avail_port);
+
+  EXPECT_NE (tmp_dir, nullptr);
+
+  status = ml_service_new (receiver_config, &receiver_h);
+  EXPECT_EQ (status, ML_ERROR_NONE);
+  if (receiver_h) {
+    status = ml_service_set_information (receiver_h, "path", tmp_dir);
+    EXPECT_EQ (status, ML_ERROR_NONE);
+
+    /* The sender connects on creation, so the receiver must exist first. */
+    status = ml_service_new (sender_config, &sender_h);
+    EXPECT_EQ (status, ML_ERROR_NONE);
+  }
+
+  if (sender_h) {
+    status = _ml_service_offloading_request_raw (
+        sender_h, "pipeline_registration_raw", payload, len);
+    EXPECT_EQ (status, ML_ERROR_NONE);
+
+    /* The receiver keeps the payload before it registers the pipeline. */
+    EXPECT_TRUE (_wait_for_registered_pipeline ("pipeline_registration_test_key", expected));
+
+    start_status = ml_service_start (receiver_h);
+    if (start_status == ML_ERROR_NONE) {
+      status = ml_service_stop (receiver_h);
+      EXPECT_EQ (status, ML_ERROR_NONE);
+    }
+
+    status = ml_service_pipeline_delete ("pipeline_registration_test_key");
+    EXPECT_EQ (status, ML_ERROR_NONE);
+
+    status = ml_service_destroy (sender_h);
+    EXPECT_EQ (status, ML_ERROR_NONE);
+  }
+
+  if (receiver_h) {
+    status = ml_service_destroy (receiver_h);
+    EXPECT_EQ (status, ML_ERROR_NONE);
+  }
+
+  if (tmp_dir) {
+    EXPECT_EQ (g_rmdir (tmp_dir), 0);
+  }
+  EXPECT_EQ (g_remove (receiver_config), 0);
+  EXPECT_EQ (g_remove (sender_config), 0);
+
+  return start_status;
+}
+
+/**
+ * @brief A training receiver gets its pipeline JSON with no trailing NUL.
+ */
+TEST_F (MLServiceTrainingOffloading, receivePipelineRawNoNul)
+{
+  /* 56 bytes: a payload of 16n+8 bytes leaves no slack in its heap chunk, so the byte after it is not NUL. */
+  gchar pipeline_json[] = "{\"pipeline\": {\"description\": \"videotestsrc ! fakesink\"}}";
+
+  ASSERT_EQ (strlen (pipeline_json), 56U);
+  EXPECT_EQ (_start_receiver_with_raw_pipeline (pipeline_json, strlen (pipeline_json)),
+      ML_ERROR_NONE);
+}
+
+/**
+ * @brief A training receiver gets a pipeline description that is not JSON.
+ */
+TEST_F (MLServiceTrainingOffloading, receivePipelineRawInvalidJson_n)
+{
+  gchar pipeline_desc[] = "fakesrc ! tee ! fakesink";
+
+  ASSERT_EQ (strlen (pipeline_desc), 24U);
+  EXPECT_EQ (_start_receiver_with_raw_pipeline (pipeline_desc, strlen (pipeline_desc)),
+      ML_ERROR_INVALID_PARAMETER);
+}
+
+/**
+ * @brief A training sender gets a reply with a model it cannot save.
+ * @note The error message must name the service key, not print the binary model as a string.
+ */
+TEST_F (MLServiceTrainingOffloading, receiveReplyInvalidPath_n)
+{
+  int status;
+  ml_service_h receiver_h = NULL;
+  ml_service_h sender_h = NULL;
+  gchar model_data[] = "offloading trained model\x01\x02\x03";
+  gchar pipeline_json[] = "{\"pipeline\": {\"description\": \"videotestsrc ! fakesink\"}}";
+  g_autofree gchar *save_dir = g_dir_make_tmp ("ml_training_XXXXXX", NULL);
+  guint avail_port = get_available_port ();
+  g_autofree gchar *receiver_config
+      = prepare_test_config ("training_offloading_receiver.conf", avail_port);
+  g_autofree gchar *sender_config
+      = prepare_test_config ("training_offloading_sender.conf", avail_port);
+
+  ASSERT_NE (save_dir, nullptr);
+
+  status = ml_service_new (receiver_config, &receiver_h);
+  EXPECT_EQ (status, ML_ERROR_NONE);
+  if (receiver_h) {
+    /* The sender connects on creation, so the receiver must exist first. */
+    status = ml_service_new (sender_config, &sender_h);
+    EXPECT_EQ (status, ML_ERROR_NONE);
+  }
+
+  if (sender_h) {
+    /* The sender cannot save the model once the directory is gone. */
+    status = ml_service_set_information (sender_h, "path", save_dir);
+    EXPECT_EQ (status, ML_ERROR_NONE);
+    EXPECT_EQ (g_rmdir (save_dir), 0);
+
+    /* The receiver can reply once it has received data from the sender. */
+    status = _ml_service_offloading_request_raw (
+        sender_h, "service_3", pipeline_json, strlen (pipeline_json));
+    EXPECT_EQ (status, ML_ERROR_NONE);
+    EXPECT_TRUE (_wait_for_registered_pipeline ("pipeline_registration_key", pipeline_json));
+
+    _error_track_start ();
+    status = _ml_service_offloading_request_raw (
+        receiver_h, "service_1", model_data, strlen (model_data));
+    EXPECT_EQ (status, ML_ERROR_NONE);
+
+    EXPECT_TRUE (_wait_for_error_report (
+        "Failed to register the received model, service key is 'trained_model_registration_key'."));
+    EXPECT_EQ (_error_track_count (NULL, "offloading trained model"), 0U);
+    _error_track_stop ();
+
+    status = ml_service_pipeline_delete ("pipeline_registration_key");
+    EXPECT_EQ (status, ML_ERROR_NONE);
+
+    status = ml_service_destroy (sender_h);
+    EXPECT_EQ (status, ML_ERROR_NONE);
+  } else {
+    g_rmdir (save_dir);
+  }
+
+  if (receiver_h) {
+    status = ml_service_destroy (receiver_h);
+    EXPECT_EQ (status, ML_ERROR_NONE);
+  }
+
+  EXPECT_EQ (g_remove (receiver_config), 0);
+  EXPECT_EQ (g_remove (sender_config), 0);
 }
 
 /**

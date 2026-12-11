@@ -19,7 +19,44 @@
 
 #include "ml-api-service-offloading.h"
 #include "nnstreamer.h"
+#include "unittest_error_hook.hh"
 #include "unittest_util.h"
+
+/**
+ * @brief Nonzero while g_byte_array_new () fills the spare capacity of the arrays it creates.
+ */
+static gint byte_array_poison_on = 0;
+
+/**
+ * @brief The number of arrays g_byte_array_new () filled.
+ */
+static gint byte_array_poisoned = 0;
+
+/**
+ * @brief The capacity of a filled array.
+ */
+#define BYTE_ARRAY_POISON_SIZE (4096U)
+
+/**
+ * @brief Override of g_byte_array_new () that fills the spare capacity with 'x' while byte_array_poison_on is set.
+ * @note Data read past the end of a filled array as a string is a run of 'x' that stops at the last byte of the capacity.
+ */
+extern "C" GByteArray *
+g_byte_array_new (void)
+{
+  static auto next_fn = (GByteArray * (*) (void) ) _get_next_symbol ("g_byte_array_new");
+  GByteArray *array;
+
+  if (!g_atomic_int_get (&byte_array_poison_on))
+    return next_fn ();
+
+  array = g_byte_array_sized_new (BYTE_ARRAY_POISON_SIZE);
+  memset (array->data, 'x', BYTE_ARRAY_POISON_SIZE - 1);
+  array->data[BYTE_ARRAY_POISON_SIZE - 1] = '\0';
+  g_atomic_int_inc (&byte_array_poisoned);
+
+  return array;
+}
 
 /**
  * @brief Structure for ml-service event callback.
@@ -28,6 +65,8 @@ typedef struct {
   ml_service_h handle;
   void *data;
   gboolean received_reply;
+  gint pipeline_registered;
+  gint model_registered;
 } _ml_service_test_data_s;
 
 /**
@@ -79,6 +118,7 @@ class MLOffloadingService : public ::testing::Test
 
     int status = ml_service_new (receiver_config, &server_h);
     ASSERT_EQ (status, ML_ERROR_NONE);
+    memset (&test_data, 0, sizeof (test_data));
     test_data.handle = server_h;
 
     status = ml_service_new (sender_config, &client_h);
@@ -123,12 +163,13 @@ _ml_service_event_cb (ml_service_event_e event, ml_information_h event_data, voi
         status = ml_service_pipeline_get (service_key, &ret_pipeline);
         EXPECT_EQ (ML_ERROR_NONE, status);
         EXPECT_STREQ ((gchar *) test_data->data, ret_pipeline);
+        g_atomic_int_inc (&test_data->pipeline_registered);
         break;
       }
     case ML_SERVICE_EVENT_MODEL_REGISTERED:
       {
         const gchar *service_key = "model_registration_test_key";
-        ml_information_h activated_model_info;
+        ml_information_h activated_model_info = NULL;
 
         status = ml_service_model_get_activated (service_key, &activated_model_info);
         EXPECT_EQ (ML_ERROR_NONE, status);
@@ -150,11 +191,51 @@ _ml_service_event_cb (ml_service_event_e event, ml_information_h event_data, voi
         EXPECT_TRUE (status == 0);
         status = ml_information_destroy (activated_model_info);
         EXPECT_EQ (ML_ERROR_NONE, status);
+        g_atomic_int_inc (&test_data->model_registered);
         break;
       }
     default:
       break;
   }
+}
+
+/**
+ * @brief Wait until the event counter reaches the expected value, for at most 10 seconds.
+ */
+static gboolean
+_wait_for_event_count (gint *counter, gint expected)
+{
+  gint64 end_time = g_get_monotonic_time () + 10 * G_TIME_SPAN_SECOND;
+
+  while (g_atomic_int_get (counter) < expected) {
+    if (g_get_monotonic_time () > end_time)
+      return FALSE;
+    g_usleep (10000);
+  }
+
+  return TRUE;
+}
+
+/**
+ * @brief Build a path in @a dir whose "file://" URI is 16 * n + 8 bytes long.
+ * @details glibc on 64-bit hosts gives exactly that many usable bytes to an allocation of
+ * such a size, so a read past the end of an unterminated copy of the URI meets the size
+ * field of the next heap chunk (never 0) instead of a NUL byte.
+ */
+static gchar *
+_build_padded_file_path (const gchar *dir, const gchar *prefix, const gchar *suffix)
+{
+  for (guint pad = 0; pad < 16U; pad++) {
+    g_autofree gchar *pad_str = g_strnfill (pad, 'x');
+    gchar *path = g_strdup_printf ("%s/%s%s%s", dir, prefix, pad_str, suffix);
+
+    if ((strlen ("file://") + strlen (path)) % 16U == 8U)
+      return path;
+
+    g_free (path);
+  }
+
+  return NULL;
 }
 
 /**
@@ -764,6 +845,234 @@ TEST_F (MLOffloadingService, launchPipeline2)
   EXPECT_EQ (status, ML_ERROR_NONE);
 
   status = ml_service_destroy (query_h);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+}
+
+/**
+ * @brief Pipeline registration with a raw payload that has no trailing NUL.
+ */
+TEST_F (MLOffloadingService, registerPipelineRawNoNul)
+{
+  int status;
+  ml_tensors_data_h input = NULL;
+  /* 24 bytes: see _build_padded_file_path() for why the size matters. */
+  gchar pipeline_desc[] = "fakesrc ! tee ! fakesink";
+
+  ASSERT_EQ (strlen (pipeline_desc), 24U);
+  test_data.data = pipeline_desc;
+  status = ml_service_set_event_cb (server_h, _ml_service_event_cb, &test_data);
+  EXPECT_EQ (status, ML_ERROR_NONE);
+
+  status = _create_tensor_data_from_str (pipeline_desc, strlen (pipeline_desc), &input);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  status = ml_service_request (client_h, "pipeline_registration_raw", input);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  EXPECT_TRUE (_wait_for_event_count (&test_data.pipeline_registered, 1));
+  EXPECT_EQ (g_atomic_int_get (&test_data.pipeline_registered), 1);
+
+  status = ml_service_pipeline_delete ("pipeline_registration_test_key");
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  status = ml_tensors_data_destroy (input);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+}
+
+/**
+ * @brief Pipeline registration from a URI with no trailing NUL, pointing to a file with no trailing NUL.
+ * @note The array that receives the file has its spare capacity filled with 'x', so a description read without a NUL after the file is wrong.
+ */
+TEST_F (MLOffloadingService, registerPipelineURINoNul)
+{
+  int status;
+  ml_tensors_data_h input = NULL;
+  gchar pipeline_desc[] = "fakesrc ! tee ! fakesink";
+
+  test_data.data = pipeline_desc;
+  status = ml_service_set_event_cb (server_h, _ml_service_event_cb, &test_data);
+  EXPECT_EQ (status, ML_ERROR_NONE);
+
+  g_autofree gchar *tmp_dir = g_dir_make_tmp ("ml_offloading_XXXXXX", NULL);
+  ASSERT_NE (tmp_dir, nullptr);
+  g_autofree gchar *test_file_path = _build_padded_file_path (tmp_dir, "test_", ".pipeline");
+  ASSERT_NE (test_file_path, nullptr);
+
+  EXPECT_TRUE (g_file_set_contents (
+      test_file_path, pipeline_desc, strlen (pipeline_desc), NULL));
+
+  g_autofree gchar *pipeline_uri = g_strdup_printf ("file://%s", test_file_path);
+  status = _create_tensor_data_from_str (pipeline_uri, strlen (pipeline_uri), &input);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  g_atomic_int_set (&byte_array_poisoned, 0);
+  g_atomic_int_set (&byte_array_poison_on, 1);
+
+  status = ml_service_request (client_h, "pipeline_registration_uri", input);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  EXPECT_TRUE (_wait_for_event_count (&test_data.pipeline_registered, 1));
+  g_atomic_int_set (&byte_array_poison_on, 0);
+  EXPECT_EQ (g_atomic_int_get (&test_data.pipeline_registered), 1);
+  /* The override must have been used, or the case checks nothing. */
+  EXPECT_GE (g_atomic_int_get (&byte_array_poisoned), 1);
+
+  status = ml_service_pipeline_delete ("pipeline_registration_test_key");
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  status = ml_tensors_data_destroy (input);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  EXPECT_EQ (g_remove (test_file_path), 0);
+  EXPECT_EQ (g_rmdir (tmp_dir), 0);
+}
+
+/**
+ * @brief Pipeline registration from a URI that cannot be fetched.
+ */
+TEST_F (MLOffloadingService, registerPipelineURIInvalid_n)
+{
+  int status;
+  ml_tensors_data_h input = NULL;
+  ml_tensors_data_h barrier = NULL;
+  gchar pipeline_desc[] = "fakesrc ! tee ! fakesink";
+
+  test_data.data = pipeline_desc;
+  status = ml_service_set_event_cb (server_h, _ml_service_event_cb, &test_data);
+  EXPECT_EQ (status, ML_ERROR_NONE);
+
+  g_autofree gchar *tmp_dir = g_dir_make_tmp ("ml_offloading_XXXXXX", NULL);
+  ASSERT_NE (tmp_dir, nullptr);
+  g_autofree gchar *pipeline_uri
+      = g_strdup_printf ("file://%s/not_existing.pipeline", tmp_dir);
+
+  status = _create_tensor_data_from_str (pipeline_uri, strlen (pipeline_uri), &input);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  status = ml_service_request (client_h, "pipeline_registration_uri", input);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  /* The receiver handles the requests in order: the second one is the barrier. */
+  status = _create_tensor_data_from_str (pipeline_desc, sizeof (pipeline_desc), &barrier);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  status = ml_service_request (client_h, "pipeline_registration_raw", barrier);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  EXPECT_TRUE (_wait_for_event_count (&test_data.pipeline_registered, 1));
+  EXPECT_EQ (g_atomic_int_get (&test_data.pipeline_registered), 1);
+
+  status = ml_service_pipeline_delete ("pipeline_registration_test_key");
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  status = ml_tensors_data_destroy (input);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+  status = ml_tensors_data_destroy (barrier);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  EXPECT_EQ (g_rmdir (tmp_dir), 0);
+}
+
+/**
+ * @brief Model registration from a URI with no trailing NUL.
+ */
+TEST_F (MLOffloadingService, registerModelURINoNul)
+{
+  int status;
+  ml_tensors_data_h input = NULL;
+  gchar model_data[] = "offloading test model\x01\x02\x03";
+
+  g_autofree gchar *src_dir = g_dir_make_tmp ("ml_offloading_XXXXXX", NULL);
+  ASSERT_NE (src_dir, nullptr);
+  g_autofree gchar *save_dir = g_dir_make_tmp ("ml_offloading_XXXXXX", NULL);
+  ASSERT_NE (save_dir, nullptr);
+
+  /* A path to save the received model file */
+  status = ml_service_set_information (server_h, "path", save_dir);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  g_autofree gchar *test_model_path = _build_padded_file_path (src_dir, "model_", ".bin");
+  ASSERT_NE (test_model_path, nullptr);
+  EXPECT_TRUE (g_file_set_contents (test_model_path, model_data, sizeof (model_data), NULL));
+
+  test_data.data = model_data;
+  status = ml_service_set_event_cb (server_h, _ml_service_event_cb, &test_data);
+  EXPECT_EQ (status, ML_ERROR_NONE);
+
+  g_autofree gchar *model_uri = g_strdup_printf ("file://%s", test_model_path);
+  status = _create_tensor_data_from_str (model_uri, strlen (model_uri), &input);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  status = ml_service_request (client_h, "model_registration_uri", input);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  EXPECT_TRUE (_wait_for_event_count (&test_data.model_registered, 1));
+  EXPECT_EQ (g_atomic_int_get (&test_data.model_registered), 1);
+
+  status = ml_service_model_delete ("model_registration_test_key", 0U);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  status = ml_tensors_data_destroy (input);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  EXPECT_EQ (g_remove (test_model_path), 0);
+  EXPECT_EQ (g_rmdir (src_dir), 0);
+  EXPECT_EQ (g_rmdir (save_dir), 0);
+}
+
+/**
+ * @brief Raw model registration that fails to save the received model.
+ * @note The error message must name the service key, not print the binary model as a string.
+ */
+TEST_F (MLOffloadingService, registerModelRawInvalidPath_n)
+{
+  int status;
+  ml_tensors_data_h input = NULL;
+  ml_tensors_data_h barrier = NULL;
+  gchar model_data[] = "offloading test model\x01\x02\x03";
+  const gchar *expected_error
+      = "Failed to register the received model, service key is 'model_registration_test_key'.";
+  gchar pipeline_desc[] = "fakesrc ! tee ! fakesink";
+
+  g_autofree gchar *save_dir = g_dir_make_tmp ("ml_offloading_XXXXXX", NULL);
+  ASSERT_NE (save_dir, nullptr);
+
+  /* The receiver cannot save the model once the directory is gone. */
+  status = ml_service_set_information (server_h, "path", save_dir);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+  EXPECT_EQ (g_rmdir (save_dir), 0);
+
+  test_data.data = pipeline_desc;
+  status = ml_service_set_event_cb (server_h, _ml_service_event_cb, &test_data);
+  EXPECT_EQ (status, ML_ERROR_NONE);
+
+  status = _create_tensor_data_from_str (model_data, strlen (model_data), &input);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  _error_track_start ();
+  status = ml_service_request (client_h, "model_registration_raw", input);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  /* The receiver handles the requests in order: the second one is the barrier. */
+  status = _create_tensor_data_from_str (pipeline_desc, sizeof (pipeline_desc), &barrier);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  status = ml_service_request (client_h, "pipeline_registration_raw", barrier);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  EXPECT_TRUE (_wait_for_event_count (&test_data.pipeline_registered, 1));
+  EXPECT_EQ (g_atomic_int_get (&test_data.model_registered), 0);
+  EXPECT_FALSE (g_file_test (save_dir, G_FILE_TEST_EXISTS));
+  EXPECT_EQ (_error_track_count (expected_error, NULL), 1U);
+  EXPECT_EQ (_error_track_count (NULL, "offloading test model"), 0U);
+  _error_track_stop ();
+
+  status = ml_service_pipeline_delete ("pipeline_registration_test_key");
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  status = ml_tensors_data_destroy (input);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+  status = ml_tensors_data_destroy (barrier);
   EXPECT_EQ (ML_ERROR_NONE, status);
 }
 
