@@ -13,9 +13,106 @@
 #include <ml-api-service-private.h>
 #include <ml-api-service.h>
 
+#include <dlfcn.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include "unittest_util.h"
+
+/**
+ * @brief Allocations recorded to check that the library releases them.
+ */
+typedef struct {
+  GMutex lock;
+  GHashTable *lists; /**< Lists returned by json_object_get_members () */
+  guint num_lists;
+} ownership_track_s;
+
+static ownership_track_s ownership_track;
+
+/**
+ * @brief The allocations recorded between the start and the stop of the recording.
+ */
+typedef struct {
+  guint num_lists;
+  guint unreleased_lists;
+} ownership_result_s;
+
+/**
+ * @brief Get the next definition of a symbol that this test overrides.
+ */
+static gpointer
+_get_next_symbol (const gchar *name)
+{
+  gpointer sym = dlsym (RTLD_NEXT, name);
+
+  if (!sym)
+    g_error ("Cannot find the symbol %s.", name);
+
+  return sym;
+}
+
+/**
+ * @brief Start recording the allocations.
+ */
+static void
+_ownership_track_start (void)
+{
+  g_mutex_lock (&ownership_track.lock);
+  ownership_track.lists = g_hash_table_new (g_direct_hash, g_direct_equal);
+  ownership_track.num_lists = 0U;
+  g_mutex_unlock (&ownership_track.lock);
+}
+
+/**
+ * @brief Stop recording, and get the number of recorded and unreleased allocations.
+ */
+static void
+_ownership_track_stop (ownership_result_s *result)
+{
+  g_mutex_lock (&ownership_track.lock);
+  result->num_lists = ownership_track.num_lists;
+  result->unreleased_lists = g_hash_table_size (ownership_track.lists);
+  g_hash_table_destroy (ownership_track.lists);
+  ownership_track.lists = NULL;
+  g_mutex_unlock (&ownership_track.lock);
+}
+
+/**
+ * @brief Override of json_object_get_members () that records the returned list.
+ */
+extern "C" GList *
+json_object_get_members (JsonObject *object)
+{
+  static auto next_fn = (GList * (*) (JsonObject *) )
+      _get_next_symbol ("json_object_get_members");
+  GList *members = next_fn (object);
+
+  g_mutex_lock (&ownership_track.lock);
+  if (ownership_track.lists && members) {
+    g_hash_table_add (ownership_track.lists, members);
+    ownership_track.num_lists++;
+  }
+  g_mutex_unlock (&ownership_track.lock);
+
+  return members;
+}
+
+/**
+ * @brief Override of g_list_free () that marks a recorded list as released.
+ * @note A recorded list freed in any other way is reported as unreleased.
+ */
+extern "C" void
+g_list_free (GList *list)
+{
+  static auto next_fn = (void (*) (GList *)) _get_next_symbol ("g_list_free");
+
+  g_mutex_lock (&ownership_track.lock);
+  if (ownership_track.lists)
+    g_hash_table_remove (ownership_track.lists, list);
+  g_mutex_unlock (&ownership_track.lock);
+
+  next_fn (list);
+}
 
 /**
  * @brief Test base class for Database of ML Service API.
@@ -1582,6 +1679,55 @@ TEST_F (MLServiceAgentTest, resource_scenario)
     g_free (res_path[i]);
     g_free (res_desc[i]);
   }
+}
+
+/**
+ * @brief Test that getting a list of resources releases the member list of every element.
+ */
+TEST_F (MLServiceAgentTest, resource_get_member_lists)
+{
+  int status;
+  const gchar *key = "res_member_lists";
+  g_autofree gchar *dir = NULL;
+  gchar *res_path[2];
+  guint i, length = 0U;
+  ownership_result_s result;
+  ml_information_list_h info_list = NULL;
+
+  dir = g_dir_make_tmp ("ml-service-XXXXXX", NULL);
+  ASSERT_NE (nullptr, dir);
+
+  status = ml_service_resource_delete (key);
+  EXPECT_TRUE (status == ML_ERROR_NONE || status == ML_ERROR_INVALID_PARAMETER);
+
+  for (i = 0; i < 2; i++) {
+    g_autofree gchar *name = g_strdup_printf ("res%u.dat", i);
+
+    res_path[i] = g_build_filename (dir, name, NULL);
+    EXPECT_TRUE (g_file_set_contents (res_path[i], "0", -1, NULL));
+
+    status = ml_service_resource_add (key, res_path[i], "member list test");
+    EXPECT_EQ (ML_ERROR_NONE, status);
+  }
+
+  _ownership_track_start ();
+  status = ml_service_resource_get (key, &info_list);
+  _ownership_track_stop (&result);
+
+  EXPECT_EQ (ML_ERROR_NONE, status);
+  EXPECT_EQ (ML_ERROR_NONE, ml_information_list_length (info_list, &length));
+  EXPECT_EQ (2U, length);
+  EXPECT_EQ (2U, result.num_lists);
+  EXPECT_EQ (0U, result.unreleased_lists);
+
+  EXPECT_EQ (ML_ERROR_NONE, ml_information_list_destroy (info_list));
+  EXPECT_EQ (ML_ERROR_NONE, ml_service_resource_delete (key));
+
+  for (i = 0; i < 2; i++) {
+    g_remove (res_path[i]);
+    g_free (res_path[i]);
+  }
+  g_rmdir (dir);
 }
 
 /**
