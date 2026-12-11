@@ -25,6 +25,13 @@
 #include <cstring>
 #include <dlfcn.h>
 
+#if defined(__TIZEN__) && defined(__FEATURE_CHECK_SUPPORT__)
+#include <sys/wait.h>
+#include <system_info.h>
+
+static void feature_race_note_init (void);
+#endif
+
 /**
  * @brief Mutexes initialized and cleared by the thread that tracks them.
  * @details Every tensors-info handle initializes its own mutex when it is created and clears it when it is destroyed, so this tells which handles are left.
@@ -60,6 +67,9 @@ g_mutex_init (GMutex *mutex)
   static auto next_fn = (void (*) (GMutex *)) get_next_symbol ("g_mutex_init");
   mutex_track_s *track = mutex_track;
 
+#if defined(__TIZEN__) && defined(__FEATURE_CHECK_SUPPORT__)
+  feature_race_note_init ();
+#endif
   next_fn (mutex);
 
   if (track) {
@@ -482,6 +492,232 @@ TEST (nnstreamer_capi_common, setTensorDataDestroyCb_n)
   ml_tensors_info_destroy (info);
 }
 
+#if defined(__TIZEN__) && defined(__FEATURE_CHECK_SUPPORT__)
+/** @brief The argument that runs this binary as the child process of featureInitConcurrentFirstCallers. */
+#define FEATURE_RACE_ARG "--feature-init-race"
+
+/** @brief The number of threads that call the feature check first, at the same time. */
+#define FEATURE_RACE_THREADS (8)
+
+/** @brief The path of this test binary, to run it again as the child process. */
+static const char *test_program = NULL;
+
+/**
+ * @brief State shared by the threads that call the feature check first.
+ */
+typedef struct {
+  gint ready; /**< The number of threads waiting for the start (atomic) */
+  gint go; /**< Non-zero when the threads may start (atomic) */
+  gint init_threads; /**< The number of threads that allocated memory or initialized a mutex in the feature check (atomic) */
+  gint probe; /**< The number of allocations and mutex inits seen while probing the overrides (atomic) */
+  gint system_info_calls; /**< The number of system_info_get_platform_bool () calls (atomic) */
+} feature_race_s;
+
+/** @brief The state of the race in the child process. */
+static feature_race_s feature_race;
+
+/** @brief True while the current thread is in the feature check of the race. */
+static thread_local bool feature_race_in_call = false;
+
+/** @brief True once the current thread is counted in feature_race.init_threads. */
+static thread_local bool feature_race_counted = false;
+
+/** @brief True while the current thread probes that the overrides see the calls of the library. */
+static thread_local bool feature_race_probing = false;
+
+/**
+ * @brief Record that the current thread allocates memory or initializes a mutex.
+ * @details In the race, the first such thread waits for a second one, so that every first caller reaches an initialization that is not serialized.
+ */
+static void
+feature_race_note_init (void)
+{
+  gint64 end_time;
+
+  if (feature_race_probing) {
+    g_atomic_int_inc (&feature_race.probe);
+    return;
+  }
+
+  if (!feature_race_in_call || feature_race_counted)
+    return;
+
+  feature_race_counted = true;
+  if (g_atomic_int_add (&feature_race.init_threads, 1) == 0) {
+    end_time = g_get_monotonic_time () + 2 * G_TIME_SPAN_SECOND;
+    while (g_atomic_int_get (&feature_race.init_threads) < 2
+           && g_get_monotonic_time () < end_time)
+      g_usleep (1000);
+  }
+}
+
+/**
+ * @brief Override of g_malloc0 () that records the allocations of the race.
+ */
+extern "C" gpointer
+g_malloc0 (gsize n_bytes)
+{
+  static auto next_fn = (gpointer (*) (gsize)) get_next_symbol ("g_malloc0");
+
+  feature_race_note_init ();
+  return next_fn (n_bytes);
+}
+
+/**
+ * @brief Override of g_malloc0_n () that records the allocations of the race.
+ */
+extern "C" gpointer
+g_malloc0_n (gsize n_blocks, gsize n_block_bytes)
+{
+  static auto next_fn = (gpointer (*) (gsize, gsize)) get_next_symbol ("g_malloc0_n");
+
+  feature_race_note_init ();
+  return next_fn (n_blocks, n_block_bytes);
+}
+
+/**
+ * @brief Override of g_try_malloc0 () that records the allocations of the race.
+ */
+extern "C" gpointer
+g_try_malloc0 (gsize n_bytes)
+{
+  static auto next_fn = (gpointer (*) (gsize)) get_next_symbol ("g_try_malloc0");
+
+  feature_race_note_init ();
+  return next_fn (n_bytes);
+}
+
+/**
+ * @brief Override of g_try_malloc0_n () that records the allocations of the race.
+ */
+extern "C" gpointer
+g_try_malloc0_n (gsize n_blocks, gsize n_block_bytes)
+{
+  static auto next_fn = (gpointer (*) (gsize, gsize)) get_next_symbol ("g_try_malloc0_n");
+
+  feature_race_note_init ();
+  return next_fn (n_blocks, n_block_bytes);
+}
+
+/**
+ * @brief Stub of the Tizen system information that supports every feature.
+ */
+extern "C" int
+system_info_get_platform_bool (const char *key, bool *value)
+{
+  (void) key;
+  g_atomic_int_inc (&feature_race.system_info_calls);
+  *value = true;
+  return SYSTEM_INFO_ERROR_NONE;
+}
+
+/**
+ * @brief Thread that calls the feature check for the first time in the process.
+ */
+static gpointer
+feature_race_thread (gpointer data)
+{
+  gint64 end_time = g_get_monotonic_time () + 5 * G_TIME_SPAN_SECOND;
+  int status;
+
+  (void) data;
+  g_atomic_int_inc (&feature_race.ready);
+  while (!g_atomic_int_get (&feature_race.go) && g_get_monotonic_time () < end_time)
+    g_thread_yield ();
+
+  feature_race_in_call = true;
+  status = _ml_tizen_get_feature_enabled (ML_FEATURE);
+  feature_race_in_call = false;
+
+  return GINT_TO_POINTER (status);
+}
+
+/**
+ * @brief Run the feature check from several threads at once, before any feature state is set.
+ * @return 0 if every thread succeeds and at most one of them initializes the feature state, 1 otherwise.
+ */
+static int
+feature_race_run (void)
+{
+  GThread *threads[FEATURE_RACE_THREADS];
+  ml_tensors_info_h info = NULL;
+  gint64 end_time;
+  int failed = 0;
+  int i, status;
+
+  for (i = 0; i < FEATURE_RACE_THREADS; i++)
+    threads[i] = g_thread_new ("feature-race", feature_race_thread, NULL);
+
+  end_time = g_get_monotonic_time () + 5 * G_TIME_SPAN_SECOND;
+  while (g_atomic_int_get (&feature_race.ready) < FEATURE_RACE_THREADS
+         && g_get_monotonic_time () < end_time)
+    g_usleep (1000);
+  g_atomic_int_set (&feature_race.go, 1);
+
+  for (i = 0; i < FEATURE_RACE_THREADS; i++) {
+    status = GPOINTER_TO_INT (g_thread_join (threads[i]));
+    if (status != ML_ERROR_NONE) {
+      g_printerr ("Thread %d: the feature check returned %d.\n", i, status);
+      failed = 1;
+    }
+  }
+
+  /* The library's own allocation and mutex init must reach the overrides, or the race proves nothing. */
+  feature_race_probing = true;
+  status = ml_tensors_info_create (&info);
+  feature_race_probing = false;
+  if (status == ML_ERROR_NONE)
+    ml_tensors_info_destroy (info);
+
+  if (g_atomic_int_get (&feature_race.ready) != FEATURE_RACE_THREADS
+      || g_atomic_int_get (&feature_race.system_info_calls) < 1
+      || g_atomic_int_get (&feature_race.probe) < 1 || status != ML_ERROR_NONE) {
+    g_printerr ("The race was not set up.\n");
+    failed = 1;
+  }
+
+  if (g_atomic_int_get (&feature_race.init_threads) > 1) {
+    g_printerr ("%d first callers initialized the feature state.\n",
+        g_atomic_int_get (&feature_race.init_threads));
+    failed = 1;
+  }
+
+  g_print ("feature-init-race: ready=%d init_threads=%d system_info_calls=%d probe=%d failed=%d\n",
+      g_atomic_int_get (&feature_race.ready), g_atomic_int_get (&feature_race.init_threads),
+      g_atomic_int_get (&feature_race.system_info_calls),
+      g_atomic_int_get (&feature_race.probe), failed);
+
+  return failed;
+}
+
+/**
+ * @brief Test that concurrent first callers of the feature check initialize its state once.
+ * @details The state is set up before this case runs, so a new process of this binary runs the race.
+ */
+TEST (nnstreamer_capi_common, featureInitConcurrentFirstCallers)
+{
+  gchar *child_argv[] = { (gchar *) test_program, (gchar *) FEATURE_RACE_ARG, NULL };
+  gchar *out = NULL, *err = NULL;
+  GError *error = NULL;
+  gint wait_status = -1;
+  gboolean spawned;
+
+  ASSERT_NE (test_program, nullptr);
+  spawned = g_spawn_sync (NULL, child_argv, NULL, (GSpawnFlags) 0, NULL, NULL,
+      &out, &err, &wait_status, &error);
+  EXPECT_TRUE (spawned) << (error ? error->message : "");
+  if (spawned) {
+    EXPECT_TRUE (WIFEXITED (wait_status)) << out << err;
+    EXPECT_EQ (WEXITSTATUS (wait_status), 0) << out << err;
+    EXPECT_NE (strstr (out, "failed=0"), nullptr) << out << err;
+  }
+
+  g_clear_error (&error);
+  g_free (out);
+  g_free (err);
+}
+#endif /* __TIZEN__ && __FEATURE_CHECK_SUPPORT__ */
+
 /**
  * @brief Main gtest
  */
@@ -489,6 +725,13 @@ int
 main (int argc, char **argv)
 {
   int result = -1;
+
+#if defined(__TIZEN__) && defined(__FEATURE_CHECK_SUPPORT__)
+  /* The child process runs the race before any feature state is set. */
+  if (argc == 2 && g_str_equal (argv[1], FEATURE_RACE_ARG))
+    return feature_race_run ();
+  test_program = argv[0];
+#endif
 
   try {
     testing::InitGoogleTest (&argc, argv);
