@@ -59,6 +59,52 @@ g_byte_array_new (void)
 }
 
 /**
+ * @brief Nonzero while ml_option_set () records the values it rejects.
+ */
+static gint option_track_on = 0;
+
+/**
+ * @brief The number of values ml_option_set () rejected while recording.
+ */
+static gint option_rejected = 0;
+
+/**
+ * @brief The last value ml_option_set () rejected while recording, reset to NULL when g_free () releases it.
+ */
+static gpointer option_rejected_value = NULL;
+
+/**
+ * @brief Override of ml_option_set () that records the values it rejects.
+ */
+extern "C" int
+ml_option_set (ml_option_h option, const char *key, void *value, ml_data_destroy_cb destroy)
+{
+  static auto next_fn = (int (*) (ml_option_h, const char *, void *,
+      ml_data_destroy_cb)) _get_next_symbol ("ml_option_set");
+  int status = next_fn (option, key, value, destroy);
+
+  if (status != ML_ERROR_NONE && g_atomic_int_get (&option_track_on)) {
+    g_atomic_int_inc (&option_rejected);
+    g_atomic_pointer_set (&option_rejected_value, value);
+  }
+
+  return status;
+}
+
+/**
+ * @brief Override of g_free () that notices the release of the value ml_option_set () rejected.
+ * @note It takes no lock: GLib calls g_free () while the locks of this test are held.
+ */
+extern "C" void (g_free) (gpointer mem)
+{
+  static auto next_fn = (void (*) (gpointer)) _get_next_symbol ("g_free");
+
+  if (mem)
+    g_atomic_pointer_compare_and_exchange (&option_rejected_value, mem, NULL);
+  next_fn (mem);
+}
+
+/**
  * @brief Structure for ml-service event callback.
  */
 typedef struct {
@@ -1074,6 +1120,77 @@ TEST_F (MLOffloadingService, registerModelRawInvalidPath_n)
   EXPECT_EQ (ML_ERROR_NONE, status);
   status = ml_tensors_data_destroy (barrier);
   EXPECT_EQ (ML_ERROR_NONE, status);
+}
+
+/**
+ * @brief Write an offloading configuration with an extra member in the "offloading" object.
+ */
+static gchar *
+_write_offloading_config (const gchar *extra_member)
+{
+  g_autofree gchar *contents = g_strdup_printf (
+      "{ \"offloading\" : { %s \"node-type\" : \"receiver\", \"host\" : \"127.0.0.1\", "
+      "\"port\" : \"%u\", \"connect-type\" : \"TCP\", \"topic\" : \"offloading_option_test\" } }",
+      extra_member, get_available_port ());
+  gchar *path = g_build_filename (g_get_tmp_dir (), "ml_conf_tmp_XXXXXX.conf", NULL);
+  gint fd = g_mkstemp (path);
+
+  if (fd < 0) {
+    g_free (path);
+    return NULL;
+  }
+  g_close (fd, NULL);
+
+  if (!g_file_set_contents (path, contents, -1, NULL)) {
+    g_remove (path);
+    g_free (path);
+    return NULL;
+  }
+
+  return path;
+}
+
+/**
+ * @brief Offloading configuration with a valid extra option.
+ */
+TEST_F (MLOffloadingService, createOptionExtraMember)
+{
+  ml_service_h handle = NULL;
+  g_autofree gchar *config = _write_offloading_config ("\"extra-option\" : \"value\",");
+
+  ASSERT_NE (config, nullptr);
+
+  EXPECT_EQ (ml_service_new (config, &handle), ML_ERROR_NONE);
+  EXPECT_NE (handle, nullptr);
+  EXPECT_EQ (ml_service_destroy (handle), ML_ERROR_NONE);
+
+  EXPECT_EQ (g_remove (config), 0);
+}
+
+/**
+ * @brief Offloading configuration with an option that has an empty name.
+ * @note The value that ml_option_set () rejects must be released.
+ */
+TEST_F (MLOffloadingService, createOptionEmptyKey_n)
+{
+  ml_service_h handle = NULL;
+  g_autofree gchar *config = _write_offloading_config ("\"\" : \"value\",");
+
+  ASSERT_NE (config, nullptr);
+
+  g_atomic_int_set (&option_rejected, 0);
+  g_atomic_pointer_set (&option_rejected_value, NULL);
+  g_atomic_int_set (&option_track_on, 1);
+
+  EXPECT_EQ (ml_service_new (config, &handle), ML_ERROR_INVALID_PARAMETER);
+  EXPECT_EQ (handle, nullptr);
+
+  g_atomic_int_set (&option_track_on, 0);
+  /* The override must have seen the rejection, or the case checks nothing. */
+  EXPECT_EQ (g_atomic_int_get (&option_rejected), 1);
+  EXPECT_EQ (g_atomic_pointer_get (&option_rejected_value), nullptr);
+
+  EXPECT_EQ (g_remove (config), 0);
 }
 
 /**
