@@ -8,10 +8,12 @@
  */
 
 #include <gtest/gtest.h>
+#include <glib/gstdio.h>
 #include <ml-api-inference-pipeline-internal.h>
 #include <ml-api-internal.h>
 #include <ml-api-service-private.h>
 #include <ml-api-service.h>
+#include <nnstreamer-edge.h>
 
 #include "ml-api-service-offloading.h"
 #include "ml-api-service-training-offloading.h"
@@ -333,6 +335,271 @@ TEST_F (MLServiceTrainingOffloading, create_p)
 }
 
 /**
+ * @brief Pipeline the receiver would normally get from the remote sender.
+ * It is self-contained on purpose: the teardown order, not the training
+ * framework, is under test here.
+ */
+static const gchar *receiver_pipe_json
+    = R"JSON({"pipeline":{"description":"videotestsrc is-live=true ! videoconvert ! video/x-raw,format=RGB,width=16,height=16,framerate=30/1 ! tensor_converter ! tensor_sink name=training_result async=false","output_node":[{"name":"training_result"}]}})JSON";
+
+/**
+ * @brief Time limit for each step of the teardown handshake, in microseconds.
+ */
+#define TEARDOWN_STEP_TIME_LIMIT (10 * G_TIME_SPAN_SECOND)
+
+/**
+ * @brief Time the sink callback waits for the test thread to start the
+ * teardown, in microseconds. It only runs out if the test thread is starved.
+ */
+#define TEARDOWN_START_TIME_LIMIT (60 * G_TIME_SPAN_SECOND)
+
+/**
+ * @brief Handshake between the sink callback and the thread tearing the
+ * service down.
+ */
+typedef struct {
+  GMutex lock;
+  GCond cond;
+  ml_training_services_s *training_s;
+  gboolean entered; /**< The sink callback is holding the streaming thread. */
+  gboolean teardown; /**< The test thread is about to tear the service down. */
+  gboolean paused; /**< The pipeline was told to leave PLAYING meanwhile. */
+  gboolean node_alive; /**< The node info was still there at that point. */
+} sink_hold_s;
+
+/**
+ * @brief Callback holding the streaming thread until the teardown reaches the
+ * pipeline, then recording whether the node info outlived that point.
+ *
+ * The 'name' of the event data is the name of the node info owned by the
+ * training offloading handle, handed over without a copy. The pipeline cannot
+ * leave PLAYING before this callback returns, so a teardown that has asked for
+ * it is blocked there, and whatever it released earlier is already gone.
+ */
+static void
+_hold_new_data_cb (ml_service_event_e event, ml_information_h event_data, void *user_data)
+{
+  sink_hold_s *hold = (sink_hold_s *) user_data;
+  ml_training_services_s *training_s = hold->training_s;
+  ml_service_node_info_s *node_info = NULL;
+  GstElement *pipeline;
+  GstState target;
+  char *node_name = NULL;
+  gboolean first, paused, node_alive = FALSE;
+  gint64 deadline;
+
+  if (event != ML_SERVICE_EVENT_NEW_DATA)
+    return;
+
+  g_mutex_lock (&hold->lock);
+  first = !hold->entered;
+  g_mutex_unlock (&hold->lock);
+
+  if (!first)
+    return;
+
+  /* Read the name before the teardown may start. */
+  EXPECT_EQ (ml_information_get (event_data, "name", (void **) &node_name), ML_ERROR_NONE);
+  EXPECT_STREQ (node_name, "training_result");
+
+  deadline = g_get_monotonic_time () + TEARDOWN_START_TIME_LIMIT;
+
+  g_mutex_lock (&hold->lock);
+  hold->entered = TRUE;
+  g_cond_broadcast (&hold->cond);
+  while (!hold->teardown) {
+    if (!g_cond_wait_until (&hold->cond, &hold->lock, deadline))
+      break;
+  }
+  g_mutex_unlock (&hold->lock);
+
+  pipeline = ((ml_pipeline *) training_s->pipeline_h)->element;
+  deadline = g_get_monotonic_time () + TEARDOWN_STEP_TIME_LIMIT;
+
+  /* The target state has nothing to wait on, poll it. */
+  while (TRUE) {
+    GST_OBJECT_LOCK (pipeline);
+    target = GST_STATE_TARGET (pipeline);
+    GST_OBJECT_UNLOCK (pipeline);
+
+    paused = (target != GST_STATE_PLAYING);
+    if (paused || g_get_monotonic_time () >= deadline)
+      break;
+
+    g_usleep (1000);
+  }
+
+  if (paused && training_s->node_table) {
+    node_info = (ml_service_node_info_s *) g_hash_table_lookup (
+        training_s->node_table, "training_result");
+    /* The event data carries the name of the node itself, not a copy. */
+    node_alive = (node_info && node_info->name == node_name);
+  }
+
+  g_mutex_lock (&hold->lock);
+  hold->paused = paused;
+  hold->node_alive = node_alive;
+  g_mutex_unlock (&hold->lock);
+}
+
+/**
+ * @brief Bring a receiver service up to the point where the sink callback has
+ * entered and is holding the streaming thread. A failure here ends this
+ * function only, the caller still tears the service down.
+ */
+static void
+_start_receiver_pipeline (ml_service_h receiver_h, const gchar *path, sink_hold_s *hold)
+{
+  ml_service_s *mls = (ml_service_s *) receiver_h;
+  ml_service_offloading_mode_e mode = ML_SERVICE_OFFLOADING_MODE_NONE;
+  nns_edge_data_h data_h = NULL;
+  gint64 deadline;
+  gboolean entered;
+  int status;
+
+  status = _ml_service_offloading_get_mode (mls, &mode, (void **) &hold->training_s);
+  ASSERT_EQ (status, ML_ERROR_NONE);
+  ASSERT_EQ (mode, ML_SERVICE_OFFLOADING_MODE_TRAINING);
+  ASSERT_NE (nullptr, hold->training_s);
+
+  status = _ml_service_training_offloading_set_path (mls, path);
+  ASSERT_EQ (status, ML_ERROR_NONE);
+
+  status = ml_service_set_event_cb (receiver_h, _hold_new_data_cb, hold);
+  ASSERT_EQ (status, ML_ERROR_NONE);
+
+  ASSERT_EQ (nns_edge_data_create (&data_h), NNS_EDGE_ERROR_NONE);
+  status = _ml_service_training_offloading_process_received_data (mls, data_h,
+      path, receiver_pipe_json, ML_SERVICE_OFFLOADING_TYPE_PIPELINE_RAW);
+  nns_edge_data_destroy (data_h);
+  ASSERT_EQ (status, ML_ERROR_NONE);
+
+  status = _ml_service_training_offloading_start (mls);
+  ASSERT_EQ (status, ML_ERROR_NONE);
+
+  deadline = g_get_monotonic_time () + TEARDOWN_STEP_TIME_LIMIT;
+
+  g_mutex_lock (&hold->lock);
+  while (!hold->entered) {
+    if (!g_cond_wait_until (&hold->cond, &hold->lock, deadline))
+      break;
+  }
+  entered = hold->entered;
+  g_mutex_unlock (&hold->lock);
+
+  ASSERT_TRUE (entered);
+}
+
+/**
+ * @brief Tell the sink callback that the teardown is about to start.
+ */
+static void
+_announce_teardown (sink_hold_s *hold)
+{
+  g_mutex_lock (&hold->lock);
+  hold->teardown = TRUE;
+  g_cond_broadcast (&hold->cond);
+  g_mutex_unlock (&hold->lock);
+}
+
+/**
+ * @brief Check what the sink callback recorded, once it has returned.
+ */
+static void
+_expect_node_outlived_pipeline (sink_hold_s *hold)
+{
+  g_mutex_lock (&hold->lock);
+  EXPECT_TRUE (hold->paused)
+      << "The pipeline was not stopped while the sink callback was running.";
+  if (hold->paused) {
+    EXPECT_TRUE (hold->node_alive)
+        << "The node info was released while the sink callback was running.";
+  }
+  g_mutex_unlock (&hold->lock);
+}
+
+/**
+ * @brief Destroying a running service must stop the pipeline before it
+ * releases the node info the sink callback is still using.
+ */
+TEST_F (MLServiceTrainingOffloading, destroyWhileRunning_p)
+{
+  int status;
+  sink_hold_s hold = {};
+  ml_service_h receiver_h = NULL;
+  g_autofree gchar *path = g_dir_make_tmp ("ml-training-offloading-XXXXXX", NULL);
+
+  ASSERT_NE (nullptr, path);
+
+  guint avail_port = get_available_port ();
+  g_autofree gchar *receiver_config
+      = prepare_test_config ("training_offloading_receiver.conf", avail_port);
+
+  status = ml_service_new (receiver_config, &receiver_h);
+  ASSERT_EQ (status, ML_ERROR_NONE);
+
+  g_mutex_init (&hold.lock);
+  g_cond_init (&hold.cond);
+
+  _start_receiver_pipeline (receiver_h, path, &hold);
+
+  _announce_teardown (&hold);
+
+  /* Destroy without stopping first. */
+  status = ml_service_destroy (receiver_h);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  _expect_node_outlived_pipeline (&hold);
+
+  g_mutex_clear (&hold.lock);
+  g_cond_clear (&hold.cond);
+
+  EXPECT_EQ (g_remove (receiver_config), 0);
+  EXPECT_EQ (g_rmdir (path), 0);
+}
+
+/**
+ * @brief Stopping the service before destroying it keeps working.
+ */
+TEST_F (MLServiceTrainingOffloading, destroyAfterStop_p)
+{
+  int status;
+  sink_hold_s hold = {};
+  ml_service_h receiver_h = NULL;
+  g_autofree gchar *path = g_dir_make_tmp ("ml-training-offloading-XXXXXX", NULL);
+
+  ASSERT_NE (nullptr, path);
+
+  guint avail_port = get_available_port ();
+  g_autofree gchar *receiver_config
+      = prepare_test_config ("training_offloading_receiver.conf", avail_port);
+
+  status = ml_service_new (receiver_config, &receiver_h);
+  ASSERT_EQ (status, ML_ERROR_NONE);
+
+  g_mutex_init (&hold.lock);
+  g_cond_init (&hold.cond);
+
+  _start_receiver_pipeline (receiver_h, path, &hold);
+
+  _announce_teardown (&hold);
+
+  status = ml_service_stop (receiver_h);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  _expect_node_outlived_pipeline (&hold);
+
+  status = ml_service_destroy (receiver_h);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  g_mutex_clear (&hold.lock);
+  g_cond_clear (&hold.cond);
+
+  EXPECT_EQ (g_remove (receiver_config), 0);
+  EXPECT_EQ (g_rmdir (path), 0);
+}
+
+/**
  * @brief Test _ml_service_training_offloading_destroy.
  */
 TEST_F (MLServiceTrainingOffloading, destroyInvalidParam1_n)
@@ -341,6 +608,48 @@ TEST_F (MLServiceTrainingOffloading, destroyInvalidParam1_n)
 
   status = _ml_service_training_offloading_destroy (NULL);
   EXPECT_EQ (ML_ERROR_INVALID_PARAMETER, status);
+}
+
+/**
+ * @brief Test _ml_service_training_offloading_destroy with a service that is
+ * not in training mode.
+ */
+TEST_F (MLServiceTrainingOffloading, destroyInvalidParam2_n)
+{
+  int status;
+  ml_service_s *mls;
+
+  g_autoptr (JsonParser) parser = NULL;
+  g_autofree gchar *json_string = NULL;
+  JsonNode *root;
+  JsonObject *object;
+
+  guint avail_port = get_available_port ();
+  g_autofree gchar *receiver_config
+      = prepare_test_config ("service_offloading_receiver.conf", avail_port);
+
+  ASSERT_TRUE (g_file_get_contents (receiver_config, &json_string, NULL, NULL));
+  parser = json_parser_new ();
+  ASSERT_TRUE (json_parser_load_from_data (parser, json_string, -1, NULL));
+  root = json_parser_get_root (parser);
+  ASSERT_NE (nullptr, root);
+  object = json_node_get_object (root);
+  ASSERT_NE (nullptr, object);
+
+  mls = _ml_service_create_internal (ML_SERVICE_TYPE_OFFLOADING);
+  ASSERT_NE (nullptr, mls);
+
+  /* The configuration has no 'training' member, so the mode stays NONE. */
+  status = _ml_service_offloading_create (mls, object);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  status = _ml_service_training_offloading_destroy (mls);
+  EXPECT_EQ (ML_ERROR_INVALID_PARAMETER, status);
+
+  status = _ml_service_destroy_internal (mls);
+  EXPECT_EQ (ML_ERROR_NONE, status);
+
+  EXPECT_EQ (g_remove (receiver_config), 0);
 }
 
 /**
