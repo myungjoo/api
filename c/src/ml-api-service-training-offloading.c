@@ -28,42 +28,6 @@
 #define DEFAULT_TIME_LIMIT 10
 
 /**
- * @brief Internal enumeration for ml-service training offloading types.
- */
-typedef enum
-{
-  ML_TRAINING_OFFLOADING_TYPE_UNKNOWN = 0,
-  ML_TRAINING_OFFLOADING_TYPE_SENDER,
-  ML_TRAINING_OFFLOADING_TYPE_RECEIVER,
-
-  ML_TRAINING_OFFLOADING_TYPE_MAX,
-} ml_training_offloaing_type_e;
-
-/**
- * @brief Internal structure for ml-service training offloading handle.
- */
-typedef struct
-{
-  ml_training_offloaing_type_e type;
-  ml_pipeline_h pipeline_h;
-
-  gchar *receiver_pipe_json_str;   /** @TRAINED_MODEL_FILE@ and @REMOTE_APP_RW_PATH@ in the receiver pipeline is converted to model_config_path, model_path, and data_path. */
-  gchar *receiver_pipe;
-  gchar *sender_pipe;
-  gchar *trained_model_path;    /* reply to remote sender */
-  gchar *path;                  /* Readable and writable path set by the app */
-
-  gboolean is_received;
-  gint time_limit;              /* second, For receiving the data necessary for training */
-  GMutex received_lock;
-  GCond received_cond;
-  GThread *received_thread;
-
-  GHashTable *transfer_data_table;
-  GHashTable *node_table;
-} ml_training_services_s;
-
-/**
  * @brief Internal function to check offloading mode and get private data for training.
  */
 static int
