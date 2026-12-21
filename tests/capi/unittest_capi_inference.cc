@@ -7638,6 +7638,110 @@ TEST (nnstreamer_capi_custom, register_filter_11_n)
 }
 
 /**
+ * @brief Results of the custom-easy filter callback in flexible_output_resize_n.
+ */
+typedef struct {
+  gint invoked; /**< The number of invocations (atomic) */
+  gint resize_status; /**< The result of writing a different size (atomic) */
+  gint write_status; /**< The result of writing the same size (atomic) */
+} custom_easy_resize_result_s;
+
+/**
+ * @brief Custom-easy filter callback that tries to resize its flexible output.
+ */
+static int
+test_custom_easy_resize_cb (const ml_tensors_data_h in, ml_tensors_data_h out, void *user_data)
+{
+  custom_easy_resize_result_s *result = (custom_easy_resize_result_s *) user_data;
+  const guint8 src[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+
+  (void) in;
+  g_atomic_int_set (
+      &result->resize_status, ml_tensors_data_set_tensor_data (out, 0, src, 8U));
+  g_atomic_int_set (
+      &result->write_status, ml_tensors_data_set_tensor_data (out, 0, src, 4U));
+  g_atomic_int_inc (&result->invoked);
+  return 0;
+}
+
+/**
+ * @brief Test for custom-easy filter with a flexible output.
+ * @detail The output buffer belongs to tensor_filter, so ml_tensors_data_set_tensor_data () must not free or replace it.
+ */
+TEST (nnstreamer_capi_custom, flexible_output_resize_n)
+{
+  const char name[] = "capi-flexible-output-resize";
+  const char pipeline[]
+      = "appsrc name=srcx ! other/tensor,dimension=(string)4:1:1:1,type=(string)uint8,framerate=(fraction)0/1 ! "
+        "tensor_filter framework=custom-easy model=capi-flexible-output-resize ! fakesink";
+  ml_tensors_info_h in_info = NULL, out_info = NULL;
+  ml_tensor_dimension dim = { 4, 1, 1, 1 };
+  ml_custom_easy_filter_h custom = NULL;
+  ml_pipeline_h pipe = NULL;
+  ml_pipeline_src_h src = NULL;
+  ml_tensors_data_h in_data = NULL;
+  custom_easy_resize_result_s result = { 0, ML_ERROR_UNKNOWN, ML_ERROR_UNKNOWN };
+  bool started = false;
+  gint64 end_time;
+
+  ASSERT_EQ (ml_tensors_info_create (&in_info), ML_ERROR_NONE);
+  EXPECT_EQ (ml_tensors_info_set_count (in_info, 1), ML_ERROR_NONE);
+  EXPECT_EQ (ml_tensors_info_set_tensor_type (in_info, 0, ML_TENSOR_TYPE_UINT8), ML_ERROR_NONE);
+  EXPECT_EQ (ml_tensors_info_set_tensor_dimension (in_info, 0, dim), ML_ERROR_NONE);
+  EXPECT_EQ (ml_tensors_info_create (&out_info), ML_ERROR_NONE);
+  EXPECT_EQ (ml_tensors_info_clone (out_info, in_info), ML_ERROR_NONE);
+  if (out_info)
+    ((ml_tensors_info_s *) out_info)->info.format = _NNS_TENSOR_FORMAT_FLEXIBLE;
+
+  EXPECT_EQ (ml_pipeline_custom_easy_filter_register (name, in_info, out_info,
+                 test_custom_easy_resize_cb, &result, &custom),
+      ML_ERROR_NONE);
+  if (custom) {
+    EXPECT_EQ (ml_pipeline_construct (pipeline, NULL, NULL, &pipe), ML_ERROR_NONE);
+  }
+  if (pipe) {
+    EXPECT_EQ (ml_pipeline_src_get_handle (pipe, "srcx", &src), ML_ERROR_NONE);
+    started = (ml_pipeline_start (pipe) == ML_ERROR_NONE);
+    EXPECT_TRUE (started);
+  }
+
+  if (src && started && ml_tensors_data_create (in_info, &in_data) == ML_ERROR_NONE) {
+    if (ml_pipeline_src_input_data (src, in_data, ML_PIPELINE_BUF_POLICY_DO_NOT_FREE)
+        == ML_ERROR_NONE) {
+      end_time = g_get_monotonic_time () + 5 * G_TIME_SPAN_SECOND;
+      while (g_atomic_int_get (&result.invoked) == 0 && g_get_monotonic_time () < end_time)
+        g_usleep (10000);
+    } else {
+      ADD_FAILURE () << "ml_pipeline_src_input_data () has failed.";
+    }
+  }
+
+  if (started) {
+    EXPECT_EQ (ml_pipeline_stop (pipe), ML_ERROR_NONE);
+  }
+  if (src) {
+    EXPECT_EQ (ml_pipeline_src_release_handle (src), ML_ERROR_NONE);
+  }
+  if (pipe) {
+    EXPECT_EQ (ml_pipeline_destroy (pipe), ML_ERROR_NONE);
+  }
+  if (custom) {
+    EXPECT_EQ (ml_pipeline_custom_easy_filter_unregister (custom), ML_ERROR_NONE);
+  }
+  if (in_data) {
+    ml_tensors_data_destroy (in_data);
+  }
+
+  EXPECT_GE (g_atomic_int_get (&result.invoked), 1);
+  EXPECT_EQ (g_atomic_int_get (&result.resize_status), ML_ERROR_INVALID_PARAMETER);
+  EXPECT_EQ (g_atomic_int_get (&result.write_status), ML_ERROR_NONE);
+
+  ml_tensors_info_destroy (in_info);
+  if (out_info)
+    ml_tensors_info_destroy (out_info);
+}
+
+/**
  * @brief Callback for tensor_if custom condition.
  */
 static int
