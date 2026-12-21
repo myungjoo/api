@@ -2,7 +2,8 @@
 /**
  * @file        unittest_capi_datatype_consistency.cc
  * @date        06 Aug 2021
- * @brief       Unit test for data type consistency with frameworks
+ * @brief       Unit test for data type consistency with frameworks and for
+ *              common ML API utilities
  * @see         https://github.com/nnstreamer/api
  * @author      MyungJoo Ham <myungjoo.ham@samsung.com>
  * @bug         No known bugs
@@ -19,6 +20,9 @@
 #include <gst/gst.h>
 
 #include <gtest/gtest.h>
+
+#include <climits>
+#include <cstring>
 
 /**
  * @brief Check the consistency of nnstreamer data types.
@@ -95,6 +99,33 @@ TEST (gstreamer_datatypes, test_all_1)
   EXPECT_EQ ((int) GST_STATE_READY, (int) ML_PIPELINE_STATE_READY);
   EXPECT_EQ ((int) GST_STATE_PAUSED, (int) ML_PIPELINE_STATE_PAUSED);
   EXPECT_EQ ((int) GST_STATE_PLAYING, (int) ML_PIPELINE_STATE_PLAYING);
+}
+
+/**
+ * @brief Test ml_strerror with valid and out-of-range error codes.
+ */
+TEST (nnstreamer_capi_common, strerror)
+{
+  const char *msg;
+
+  msg = ml_strerror (ML_ERROR_INVALID_PARAMETER);
+  ASSERT_NE (msg, nullptr);
+  EXPECT_NE (strstr (msg, "(EINVAL)"), nullptr);
+  EXPECT_EQ (ml_strerror (EINVAL), msg);
+
+  EXPECT_EQ (ml_strerror (ML_ERROR_NONE), nullptr);
+  EXPECT_EQ (ml_strerror (100000), nullptr);
+  EXPECT_EQ (ml_strerror (-100000), nullptr);
+}
+
+/**
+ * @brief Test ml_strerror with the extreme integer values.
+ */
+TEST (nnstreamer_capi_common, strerrorIntLimits_n)
+{
+  EXPECT_EQ (ml_strerror (INT_MIN), nullptr);
+  EXPECT_EQ (ml_strerror (INT_MIN + 1), nullptr);
+  EXPECT_EQ (ml_strerror (INT_MAX), nullptr);
 }
 
 /**
