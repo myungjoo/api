@@ -173,8 +173,14 @@ _ml_tensors_info_create_from (const ml_tensors_info_h in,
   else
     status = ml_tensors_info_create (out);
 
-  if (status == ML_ERROR_NONE)
-    status = ml_tensors_info_clone (*out, in);
+  if (status != ML_ERROR_NONE)
+    return status;
+
+  status = ml_tensors_info_clone (*out, in);
+  if (status != ML_ERROR_NONE) {
+    ml_tensors_info_destroy (*out);
+    *out = NULL;
+  }
 
   return status;
 }
