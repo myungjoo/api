@@ -1381,14 +1381,14 @@ static const char *strerrors[] = {
 const char *
 ml_strerror (int errnum)
 {
-  int size = sizeof (strerrors) / sizeof (strerrors[0]);
+  unsigned int size = sizeof (strerrors) / sizeof (strerrors[0]);
+  unsigned int idx;
 
-  if (errnum < 0)
-    errnum = errnum * -1;
+  idx = (errnum < 0) ? 0U - (unsigned int) errnum : (unsigned int) errnum;
 
-  if (errnum == 0 || errnum >= size)
+  if (idx == 0 || idx >= size)
     return NULL;
-  return strerrors[errnum];
+  return strerrors[idx];
 }
 
 /**
