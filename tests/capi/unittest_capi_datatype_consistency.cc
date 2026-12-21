@@ -311,6 +311,178 @@ TEST (nnstreamer_capi_common, infoCreateFromInvalid_n)
 }
 
 /**
+ * @brief Test ml_tensors_data_set_tensor_data reallocates the buffer of a flexible tensor it owns.
+ */
+TEST (nnstreamer_capi_common, setTensorDataFlexible)
+{
+  ml_tensors_info_h info;
+  ml_tensors_data_h data = NULL;
+  const guint8 src[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+  void *raw = NULL;
+  size_t raw_size = 0;
+
+  info = create_test_info (true);
+  ASSERT_EQ (ml_tensors_data_create (info, &data), ML_ERROR_NONE);
+
+  EXPECT_EQ (ml_tensors_data_set_tensor_data (data, 0, src, 4U), ML_ERROR_NONE);
+  EXPECT_EQ (ml_tensors_data_set_tensor_data (data, 0, src, 8U), ML_ERROR_NONE);
+  EXPECT_EQ (ml_tensors_data_get_tensor_data (data, 0, &raw, &raw_size), ML_ERROR_NONE);
+  EXPECT_EQ (raw_size, 8U);
+  EXPECT_TRUE (raw != NULL && memcmp (raw, src, 8U) == 0);
+
+  EXPECT_EQ (ml_tensors_data_set_tensor_data (data, 0, src + 6, 2U), ML_ERROR_NONE);
+  EXPECT_EQ (ml_tensors_data_get_tensor_data (data, 0, &raw, &raw_size), ML_ERROR_NONE);
+  EXPECT_EQ (raw_size, 2U);
+  EXPECT_TRUE (raw != NULL && memcmp (raw, src + 6, 2U) == 0);
+
+  EXPECT_EQ (ml_tensors_data_destroy (data), ML_ERROR_NONE);
+  ml_tensors_info_destroy (info);
+}
+
+/**
+ * @brief Test a handle cloned without buffers (as for the output of ml_single_invoke) owns the buffers set later.
+ */
+TEST (nnstreamer_capi_common, setTensorDataFlexibleCloneNoAlloc)
+{
+  ml_tensors_info_h info;
+  ml_tensors_data_h tmpl = NULL, data = NULL;
+  const guint8 src[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+  void *raw = NULL;
+  size_t raw_size = 0;
+
+  info = create_test_info (true);
+  ASSERT_EQ (_ml_tensors_data_create_no_alloc (info, &tmpl), ML_ERROR_NONE);
+  ASSERT_EQ (_ml_tensors_data_clone_no_alloc ((ml_tensors_data_s *) tmpl, &data), ML_ERROR_NONE);
+
+  EXPECT_EQ (ml_tensors_data_set_tensor_data (data, 0, src, 8U), ML_ERROR_NONE);
+  EXPECT_EQ (ml_tensors_data_set_tensor_data (data, 0, src, 4U), ML_ERROR_NONE);
+  EXPECT_EQ (ml_tensors_data_get_tensor_data (data, 0, &raw, &raw_size), ML_ERROR_NONE);
+  EXPECT_EQ (raw_size, 4U);
+  EXPECT_TRUE (raw != NULL && memcmp (raw, src, 4U) == 0);
+
+  EXPECT_EQ (ml_tensors_data_destroy (data), ML_ERROR_NONE);
+  EXPECT_EQ (_ml_tensors_data_destroy_internal (tmpl, FALSE), ML_ERROR_NONE);
+  ml_tensors_info_destroy (info);
+}
+
+/**
+ * @brief Test a handle cloned from one with buffers does not own the shared buffers.
+ */
+TEST (nnstreamer_capi_common, setTensorDataCloneNoAllocShared_n)
+{
+  ml_tensors_info_h info;
+  ml_tensors_data_h src_data = NULL, data = NULL;
+  ml_tensors_data_s *_data;
+  const guint8 src[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+  void *shared;
+
+  info = create_test_info (true);
+  ASSERT_EQ (ml_tensors_data_create (info, &src_data), ML_ERROR_NONE);
+  EXPECT_EQ (ml_tensors_data_set_tensor_data (src_data, 0, src, 4U), ML_ERROR_NONE);
+  shared = ((ml_tensors_data_s *) src_data)->tensors[0].data;
+
+  ASSERT_EQ (_ml_tensors_data_clone_no_alloc ((ml_tensors_data_s *) src_data, &data),
+      ML_ERROR_NONE);
+  _data = (ml_tensors_data_s *) data;
+  EXPECT_EQ (_data->tensors[0].data, shared);
+
+  EXPECT_EQ (ml_tensors_data_set_tensor_data (data, 0, src, 8U), ML_ERROR_INVALID_PARAMETER);
+  EXPECT_EQ (_data->tensors[0].data, shared);
+  EXPECT_EQ (_data->tensors[0].size, 4U);
+
+  EXPECT_EQ (_ml_tensors_data_destroy_internal (data, FALSE), ML_ERROR_NONE);
+  EXPECT_EQ (ml_tensors_data_destroy (src_data), ML_ERROR_NONE);
+  ml_tensors_info_destroy (info);
+}
+
+/**
+ * @brief Test ml_tensors_data_set_tensor_data does not reallocate a borrowed buffer.
+ * @details The tensor points into memory the handle does not own (as in a sink or custom-filter callback), so it must not be freed.
+ */
+TEST (nnstreamer_capi_common, setTensorDataBorrowed_n)
+{
+  ml_tensors_info_h info;
+  ml_tensors_data_h data = NULL;
+  ml_tensors_data_s *_data;
+  guint8 borrowed[4] = { 0 };
+  const guint8 src[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+
+  info = create_test_info (true);
+  ASSERT_EQ (_ml_tensors_data_create_no_alloc (info, &data), ML_ERROR_NONE);
+  _data = (ml_tensors_data_s *) data;
+
+  /* No buffer yet: allocating one here would leak, the owner does not free it. */
+  EXPECT_EQ (ml_tensors_data_set_tensor_data (data, 0, src, 4U), ML_ERROR_INVALID_PARAMETER);
+  EXPECT_EQ (_data->tensors[0].data, nullptr);
+
+  _data->tensors[0].data = borrowed;
+  _data->tensors[0].size = sizeof (borrowed);
+
+  EXPECT_EQ (ml_tensors_data_set_tensor_data (data, 0, src, 8U), ML_ERROR_INVALID_PARAMETER);
+  EXPECT_EQ (ml_tensors_data_set_tensor_data (data, 0, src, 2U), ML_ERROR_INVALID_PARAMETER);
+  EXPECT_EQ (_data->tensors[0].data, (void *) borrowed);
+  EXPECT_EQ (_data->tensors[0].size, sizeof (borrowed));
+
+  /* The same size is copied into the borrowed buffer. */
+  EXPECT_EQ (ml_tensors_data_set_tensor_data (data, 0, src, 4U), ML_ERROR_NONE);
+  EXPECT_EQ (_data->tensors[0].data, (void *) borrowed);
+  EXPECT_EQ (memcmp (borrowed, src, 4U), 0);
+
+  EXPECT_EQ (_ml_tensors_data_destroy_internal (data, FALSE), ML_ERROR_NONE);
+  ml_tensors_info_destroy (info);
+}
+
+/** @brief The number of calls to test_data_destroy_cb (). */
+static int destroy_cb_count = 0;
+
+/**
+ * @brief Destroy callback that releases the buffers of a tensors-data handle.
+ */
+static int
+test_data_destroy_cb (void *handle, void *user_data)
+{
+  ml_tensors_data_s *_data = (ml_tensors_data_s *) handle;
+  guint i;
+
+  (void) user_data;
+  for (i = 0; i < _data->num_tensors; i++)
+    g_clear_pointer (&_data->tensors[i].data, g_free);
+
+  destroy_cb_count++;
+  return ML_ERROR_NONE;
+}
+
+/**
+ * @brief Test ml_tensors_data_set_tensor_data does not reallocate a buffer released by a destroy callback.
+ */
+TEST (nnstreamer_capi_common, setTensorDataDestroyCb_n)
+{
+  ml_tensors_info_h info;
+  ml_tensors_data_h data = NULL;
+  ml_tensors_data_s *_data;
+  const guint8 src[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+  void *buffer;
+
+  info = create_test_info (true);
+  ASSERT_EQ (ml_tensors_data_create (info, &data), ML_ERROR_NONE);
+  EXPECT_EQ (ml_tensors_data_set_tensor_data (data, 0, src, 4U), ML_ERROR_NONE);
+
+  _data = (ml_tensors_data_s *) data;
+  buffer = _data->tensors[0].data;
+  _data->destroy = test_data_destroy_cb;
+  _data->user_data = NULL;
+
+  EXPECT_EQ (ml_tensors_data_set_tensor_data (data, 0, src, 8U), ML_ERROR_INVALID_PARAMETER);
+  EXPECT_EQ (_data->tensors[0].data, buffer);
+  EXPECT_EQ (_data->tensors[0].size, 4U);
+
+  destroy_cb_count = 0;
+  EXPECT_EQ (ml_tensors_data_destroy (data), ML_ERROR_NONE);
+  EXPECT_EQ (destroy_cb_count, 1);
+  ml_tensors_info_destroy (info);
+}
+
+/**
  * @brief Main gtest
  */
 int
